@@ -79,6 +79,14 @@ jobs:
           if grep -q 'ayusync.cloud' "$F"; then echo 'AyuSync endpoint not patched' >&2; exit 1; fi
                     sed -i 's/APP_DISPLAY_NAME = "BananaGram"/APP_DISPLAY_NAME = "NanoGram"/' "$F"
           grep -q 'APP_DISPLAY_NAME = "NanoGram"' "$F"
+                - name: Fix NanoGramAiInit final-variable compile error
+        run: |
+          F="TMessagesProj/src/main/java/nanogram/ai/NanoGramAiInit.java"
+          sed -i 's|fragmentView.getViewTreeObserver().addOnPreDrawListener|final View fv = fragmentView;\n            fragmentView.getViewTreeObserver().addOnPreDrawListener|' "$F"
+          sed -i 's|syncRow((ViewGroup) fragmentView, host, list);|syncRow((ViewGroup) fv, host, list);|' "$F"
+          grep -q 'final View fv = fragmentView;' "$F" || { echo 'final-alias patch did not apply' >&2; exit 1; }
+          grep -q 'syncRow((ViewGroup) fv, host, list);' "$F" || { echo 'syncRow patch did not apply' >&2; exit 1; }
+          
           
 
       - name: Prepare NanoGram AI (Groq key + shortcut export)
