@@ -23,25 +23,25 @@ jobs:
       CCACHE_MAXSIZE: 2G
       KEY_DIR: /home/runner/.bananagram-personal
 
-    steps:
+steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           persist-credentials: false
 
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+- uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
           java-version: '17'
           cache: gradle
 
-      - name: Restore personal signing key
+- name: Restore personal signing key
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /home/runner/.bananagram-personal
           key: bananagram-personal-signing-v1
 
-      - name: Create personal signing key (first run only)
+- name: Create personal signing key (first run only)
         run: |
           mkdir -p "$KEY_DIR"
           if [ ! -f "$KEY_DIR/release.p12" ] || [ ! -s "$KEY_DIR/pass.txt" ]; then
@@ -54,42 +54,300 @@ jobs:
           fi
           test -s "$KEY_DIR/release.p12"
 
-      - name: Restore Gradle build cache
+- name: Restore Gradle build cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.gradle/caches/build-cache-1
           key: personal-gradle-tasks-${{ github.run_id }}
           restore-keys: personal-gradle-tasks-
 
-      - name: Restore native compiler cache
+- name: Restore native compiler cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /home/runner/.cache/bananagram-personal-ccache
           key: personal-ccache-${{ github.run_id }}
           restore-keys: personal-ccache-
 
-      - name: Apply security patches (updates off, AyuSync endpoint dead)
+- name: Apply security patches (updates off, AyuSync endpoint dead)
         run: |
           F="TMessagesProj/src/main/java/com/exteragram/messenger/ExteraConfig.java"
           sed -i 's/getBoolean("checkUpdatesOnLaunch", true)/getBoolean("checkUpdatesOnLaunch", false)/' "$F"
           grep -q 'getBoolean("checkUpdatesOnLaunch", false)' "$F"
-                
-          F="TMessagesProj/src/main/java/com/radolyn/ayugram/AyuConstants.java"
+
+F="TMessagesProj/src/main/java/com/radolyn/ayugram/AyuConstants.java"
           sed -i 's/"ayusync-dev.radolyn.com:5000"/"127.0.0.1:1"/; s/"ayusync.cloud"/"127.0.0.1:1"/' "$F"
           if grep -q 'ayusync.cloud' "$F"; then echo 'AyuSync endpoint not patched' >&2; exit 1; fi
-                    sed -i 's/APP_DISPLAY_NAME = "BananaGram"/APP_DISPLAY_NAME = "NanoGram"/' "$F"
-          grep -q 'APP_DISPLAY_NAME = "NanoGram"' "$F"
-      - name: Fix NanoGramAiInit final-variable compile error
-        run: |
-          F="TMessagesProj/src/main/java/nanogram/ai/NanoGramAiInit.java"
-          sed -i 's|fragmentView.getViewTreeObserver().addOnPreDrawListener|final View fv = fragmentView;\n            fragmentView.getViewTreeObserver().addOnPreDrawListener|' "$F"
-          sed -i 's|syncRow((ViewGroup) fragmentView, host, list);|syncRow((ViewGroup) fv, host, list);|' "$F"
-          grep -q 'final View fv = fragmentView;' "$F" || { echo 'final-alias patch did not apply' >&2; exit 1; }
-          grep -q 'syncRow((ViewGroup) fv, host, list);' "$F" || { echo 'syncRow patch did not apply' >&2; exit 1; }
-          
-          
 
-      - name: Prepare NanoGram AI (Groq key + shortcut export)
+- name: Gate AI row to first chat folder only (v8)
+        run: |
+          python3 - <<'PYEOF'
+          # -*- coding: utf-8 -*-
+          p = "TMessagesProj/src/main/java/nanogram/ai/NanoGramAiInit.java"
+          s = open(p, encoding="utf-8").read()
+
+def line_start(needle):
+              i = s.index(needle)
+              return s.rindex("\n", 0, i) + 1
+
+def doc_start(needle):
+              i = s.index(needle)
+              return s.rindex("    /**", 0, i)
+
+# 1) Static check: the folder pager must exist for the gate to work.
+          d = "TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java"
+          if "ViewPagerFixed viewPager" not in open(d, encoding="utf-8").read():
+              raise SystemExit("DialogsActivity has no ViewPagerFixed viewPager field")
+
+# 2) handleLayout: pin ONE row to the stable fragment view, gate by folder.
+          a1 = line_start("View list = findInstanceOf((ViewGroup) fragmentView, org.telegram.ui.Components.RecyclerListView.class);")
+          b1 = doc_start("v7 CORE")
+          tail = '''        // v8: ONE row per chat list, pinned to the stable fragment view
+        // (NOT to a per-folder page host). Folder pages are created and
+        // destroyed while swiping; the fragment view survives, so the row
+        // can never duplicate across folders or wander between them.
+        final View fv = fragmentView;
+        final ViewGroup host = (ViewGroup) fv;
+
+View existing = host.findViewWithTag(ROW_TAG);
+        if (existing == null) {
+            Activity activity = findActivity(fv);
+            if (activity == null) {
+                return;
+            }
+            pinRow(activity, host);
+        }
+
+// v8: per-frame sync. The row is visible ONLY while the first
+        // (leftmost) folder tab is open and hidden in every other folder.
+        try {
+            synchronized (wired) {
+                if (wired.containsKey(fv)) {
+                    return;
+                }
+                wired.put(fv, Boolean.TRUE);
+            }
+            fv.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+                @Override
+                public boolean onPreDraw() {
+                    try {
+                        syncRow(host, dialogsActivity);
+                    } catch (Throwable ignored) { }
+                    return true; // never block drawing
+                }
+            });
+        } catch (Throwable ignored) { }
+    }
+'''
+          s = s[:a1] + tail + "\n" + s[b1:]
+
+# 3) syncRow + folder gate + helpers.
+          a2 = doc_start("v7 CORE")
+          b2 = doc_start("Preferred row position")
+          sync = '''    /**
+     * v8 CORE: runs every frame before drawing. The single row lives in the
+     * fragment view and is shown ONLY while the first (leftmost) folder tab
+     * is the current one; in every other folder it is removed from layout
+     * completely (GONE), so it can never overlap the header or gestures.
+     */
+    private static void syncRow(ViewGroup fragmentView, org.telegram.ui.DialogsActivity dialogsActivity) {
+        try {
+            View row = fragmentView.findViewWithTag(ROW_TAG);
+            if (row == null) {
+                return;
+            }
+
+if (!isDialogsFirstFolder(dialogsActivity)) {
+                if (row.getVisibility() == View.VISIBLE) {
+                    row.animate().cancel();
+                    row.setAlpha(0f);
+                    row.setVisibility(View.GONE);
+                }
+                return;
+            }
+            if (row.getVisibility() != View.VISIBLE) {
+                row.setVisibility(View.VISIBLE);
+            }
+
+View tabs = findInstanceOf(fragmentView, org.telegram.ui.Components.FilterTabsView.class);
+            int top = rowTopOffset(fragmentView, fragmentView, tabs);
+            if (top <= 0) {
+                // Tabs are scrolled out (stories section) or not measurable
+                // yet: keep the row transparent until the anchor resolves.
+                if (row.getAlpha() > 0f) {
+                    row.animate().cancel();
+                    row.setAlpha(0f);
+                }
+                return;
+            }
+
+if (Math.abs(row.getTranslationY() - top) >= 1f) {
+                row.setTranslationY(top);
+            }
+
+if (row.getAlpha() < 1f && row.getHeight() > 0) {
+                row.animate().alpha(1f).setDuration(200).start();
+            }
+
+// v8: pad ONLY the dialogs list that is on screen right now
+            // (the first folder's list), and only while the scroll is idle.
+            View list = findVisibleDialogsList(fragmentView);
+            if (list == null) {
+                return;
+            }
+            boolean scrollIdle = true;
+            if (list instanceof RecyclerView) {
+                scrollIdle = ((RecyclerView) list).getScrollState() == RecyclerView.SCROLL_STATE_IDLE;
+            }
+            if (scrollIdle && row.getHeight() > 0) {
+                int[] hostLoc = new int[2];
+                int[] listLoc = new int[2];
+                fragmentView.getLocationOnScreen(hostLoc);
+                list.getLocationOnScreen(listLoc);
+                int needed = top + row.getHeight() - (listLoc[1] - hostLoc[1]);
+                if (needed > 0 && Math.abs(list.getPaddingTop() - needed) >= 4) {
+                    list.setPadding(list.getPaddingLeft(), needed,
+                            list.getPaddingRight(), list.getPaddingBottom());
+                }
+            }
+        } catch (Throwable ignored) { }
+    }
+
+/**
+     * v8: true while the chat list shows the FIRST (leftmost) folder tab.
+     * Reads the same ViewPager Telegram itself uses for folders; if the
+     * pager is absent (no folders) or anything fails, the single visible
+     * list counts as the first one (fail-soft, row stays).
+     */
+    private static boolean isDialogsFirstFolder(org.telegram.ui.DialogsActivity dialogsActivity) {
+        try {
+            if (dialogsActivity == null) {
+                return true;
+            }
+            Field vpField;
+            try {
+                vpField = dialogsActivity.getClass().getField("viewPager");
+            } catch (Throwable missedPublic) {
+                vpField = dialogsActivity.getClass().getDeclaredField("viewPager");
+                vpField.setAccessible(true);
+            }
+            Object viewPager = vpField.get(dialogsActivity);
+            if (viewPager == null) {
+                return true;
+            }
+            java.lang.reflect.Method getCurrentItem = viewPager.getClass().getMethod("getCurrentItem");
+            Object item = getCurrentItem.invoke(viewPager);
+            if (item instanceof Integer) {
+                return ((Integer) item).intValue() == 0;
+            }
+        } catch (Throwable ignored) { }
+        return true;
+    }
+
+/**
+     * v8: the dialogs RecyclerListView currently drawn on screen. Folder
+     * pages sit side by side in the ViewPager; the visible one is aligned
+     * with the fragment's left edge. The tallest match wins, so smaller
+     * RecyclerViews can never steal the padding.
+     */
+    private static View findVisibleDialogsList(ViewGroup fragmentView) {
+        try {
+            ArrayList<org.telegram.ui.Components.RecyclerListView> lists =
+                    findAllInstanceOf(fragmentView, org.telegram.ui.Components.RecyclerListView.class);
+            int[] fvLoc = new int[2];
+            fragmentView.getLocationOnScreen(fvLoc);
+            View best = null;
+            int bestHeight = 0;
+            for (int i = 0; i < lists.size(); i++) {
+                View candidate = lists.get(i);
+                if (candidate == null || candidate.getWidth() <= 0) {
+                    continue;
+                }
+                int[] loc = new int[2];
+                candidate.getLocationOnScreen(loc);
+                boolean aligned = Math.abs(loc[0] - fvLoc[0]) <= Math.max(4, fragmentView.getWidth() / 8);
+                if (aligned && candidate.getHeight() > bestHeight) {
+                    best = candidate;
+                    bestHeight = candidate.getHeight();
+                }
+            }
+            return best;
+        } catch (Throwable ignored) { }
+        return null;
+    }
+'''
+          s = s[:a2] + sync + "\n" + s[b2:]
+
+# 4) pinRow: single row, no fade here (syncRow fades it in).
+          a3 = doc_start("Creates the row and positions it once the layout is measurable")
+          b3 = doc_start("Depth-first search for the first view of the given type")
+          pin = '''    /**
+     * v8: creates the single row inside the fragment view. It starts
+     * invisible; syncRow positions it under the folder tabs and fades it
+     * in only while the first folder is open, so it never flashes in
+     * other folders or on returning from a chat.
+     */
+    private static void pinRow(Activity activity, final ViewGroup host) {
+        final View row = NanoGramAiRow.createWithDivider(activity);
+        row.setTag(ROW_TAG);
+        row.setAlpha(0f);
+        row.setVisibility(View.INVISIBLE);
+        host.addView(row, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+
+row.post(new Runnable() {
+            int attempts = 0;
+
+@Override
+            public void run() {
+                try {
+                    View tabs = findInstanceOf(host, org.telegram.ui.Components.FilterTabsView.class);
+                    int top = rowTopOffset(host, host, tabs);
+                    if (attempts < 12 && (host.getWidth() <= 0 || top <= 0)) {
+                        attempts++;
+                        row.postDelayed(this, 250);
+                        return;
+                    }
+                    if (top <= 0) {
+                        return; // syncRow resolves the anchor on later frames
+                    }
+                    int width = Math.max(1, host.getWidth());
+                    row.measure(
+                            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                    if (row.getMeasuredHeight() <= 0) {
+                        return;
+                    }
+                    row.setTranslationY(top);
+                    // Fade-in is handled by syncRow (first-folder gate).
+                } catch (Throwable ignored) { }
+            }
+        });
+    }
+'''
+          s = s[:a3] + pin + "\n" + s[b3:]
+
+# 5) Verify.
+          for needle in [
+              "isDialogsFirstFolder",
+              "syncRow(host, dialogsActivity)",
+              "pinRow(activity, host)",
+              "row.setVisibility(View.GONE)",
+              "findVisibleDialogsList(fragmentView)",
+          ]:
+              if needle not in s:
+                  raise SystemExit("v8 patch missing: " + needle)
+          for stale in [
+              "syncRow((ViewGroup) fragmentView, host, list)",
+              "View list = findInstanceOf((ViewGroup) fragmentView, org.telegram.ui.Components.RecyclerListView.class);",
+              "pinRow(activity, host, list, (ViewGroup) fragmentView)",
+          ]:
+              if stale in s:
+                  raise SystemExit("v8 patch left stale code: " + stale)
+          open(p, "w", encoding="utf-8").write(s)
+          print("v8 folder-gate patch applied")
+          PYEOF
+
+- name: Prepare NanoGram AI (Groq key + shortcut export)
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: |
@@ -100,7 +358,7 @@ jobs:
           sed -i '/nanogram.ai.NanoGramAiActivity/{n;s/android:exported="false"/android:exported="true"/}' "$M"
           grep -A1 'nanogram.ai.NanoGramAiActivity' "$M" | grep -q 'android:exported="true"'
 
-      - name: Prepare ccache
+- name: Prepare ccache
         run: |
           if ! command -v ccache >/dev/null; then
             sudo apt-get update -qq
@@ -109,14 +367,14 @@ jobs:
           mkdir -p "$CCACHE_DIR"
           ccache --zero-stats
 
-      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+- uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
           packages: ''
 
-      - name: Install Android build tools
+- name: Install Android build tools
         run: sdkmanager --install 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.2.12479018' 'cmake;3.22.1'
 
-      - name: Build signed release APK
+- name: Build signed release APK
         env:
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
@@ -128,7 +386,7 @@ jobs:
           export BANANAGRAM_RELEASE_KEY_PASSWORD="$BANANAGRAM_RELEASE_STORE_PASSWORD"
           python3 scripts/build-android.py -- --build-cache -Dorg.gradle.jvmargs=-Xmx3g -Dorg.gradle.workers.max=2 :TMessagesProj_AppStandalone:assembleAfatStandalone
 
-      - name: Collect APK
+- name: Collect APK
         run: |
           mkdir -p dist
           APK="$(find TMessagesProj_AppStandalone/build -path '*outputs/apk*' -name 'app.apk' | head -n1)"
@@ -137,11 +395,10 @@ jobs:
           cp "$APK" dist/NanoGram-personal.apk
           cd dist && sha256sum ./* > SHA256SUMS
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+- uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: NanoGram-personal-apk
           path: dist/
           if-no-files-found: error
           retention-days: 30
-          # re-register 2026-11-26
           
